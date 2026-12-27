@@ -1,0 +1,36 @@
+{
+    "company": "RepairFlow AI",
+    "currency": "INR",
+    "data_type": "mock",
+    "services": [
+        {
+            "service_id": "SRV001",
+            "appliance": "All",
+            "service_name": "Standard inspection",
+            "price": 299
+        },
+        {
+            "service_id": "SRV002",
+            "appliance": "AC",
+            "service_name": "AC cleaning",
+            "price": 599
+        },
+        {
+            "service_id": "SRV003",
+            "appliance": "Washing Machine",
+            "service_name": "General servicing",
+            "price": 499
+        },
+        {
+            "service_id": "SRV004",
+            "appliance": "Refrigerator",
+            "service_name": "General servicing",
+            "price": 499
+        }
+    ],
+    "terms": [
+        "Spare parts are charged separately.",
+        "Final repair cost depends on inspection.",
+        "Prices are mock prices for demonstration purposes."
+    ]
+}

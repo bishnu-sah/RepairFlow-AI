@@ -1,0 +1,7 @@
+from app.repositories.customer_repository import CustomerRepository
+from app.repositories.visit_repository import VisitRepository
+from app.repositories.technician_repository import TechnicianRepository
+from app.repositories.schedule_repository import ScheduleRepository
+from app.repositories.waiting_list_repository import WaitingListRepository
+from app.repositories.call_repository import CallRepository
+from app.repositories.human_review_repository import HumanReviewRepository
