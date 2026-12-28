@@ -4,7 +4,6 @@ import time
 from datetime import date
 
 from app.graph.state import AgentState
-
 from app.database.postgresql import SessionLocal
 
 from app.repositories.visit_repository import VisitRepository
@@ -16,6 +15,46 @@ from app.services.audit_service import AuditService
 
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_appliance(value: str | None) -> str:
+
+    if not value:
+        return ""
+
+    normalized = " ".join(
+        value.strip().lower().split()
+    )
+
+    aliases = {
+        "ac": "ac",
+        "a/c": "ac",
+        "air conditioner": "ac",
+        "air conditioning": "ac",
+        "fridge": "refrigerator",
+        "refrigerator": "refrigerator",
+        "washing machine": "washing machine",
+        "washer": "washing machine"
+    }
+
+    return aliases.get(normalized, normalized)
+
+
+def prioritize_slots(
+    slots: list[dict],
+    preferred_slot: str | None
+) -> list[dict]:
+
+    if not preferred_slot:
+        return slots
+
+    return sorted(
+        slots,
+        key=lambda slot: (
+            f"{slot['start_time']}-{slot['end_time']}"
+            != preferred_slot
+        )
+    )
 
 
 def decision_agent(state: AgentState) -> dict:
@@ -34,6 +73,11 @@ def decision_agent(state: AgentState) -> dict:
     language = state.get("language", "en")
 
     intent = state.get("intent", "unknown")
+
+    appointment_intent = state.get(
+        "appointment_intent",
+        "unknown"
+    )
 
     details = state.get("extracted_details", {})
 
@@ -65,13 +109,17 @@ def decision_agent(state: AgentState) -> dict:
     message = ""
     errors = []
 
+    appliance_conflict = False
+
     try:
 
-        # Automatically commit or rollback transaction
         with SessionLocal.begin() as db:
 
+            # Verify visit ownership
+
             visit = VisitRepository.get_by_id(
-                db, visit_id
+                db,
+                visit_id
             )
 
             if visit is None:
@@ -86,7 +134,8 @@ def decision_agent(state: AgentState) -> dict:
                     "Customer and visit do not match"
                 )
 
-            # Persist opt-out independently of scheduling
+            # Persist communication preferences
+
             if do_not_call or intent == "opt_out":
 
                 decision_result = (
@@ -98,7 +147,85 @@ def decision_agent(state: AgentState) -> dict:
 
                 do_not_call = True
 
+            # Validate appointment consistency
+
+            if (
+                intent in ("confirm", "reschedule")
+                and urgency != "urgent"
+                and not do_not_call
+                and not requires_human
+            ):
+
+                visit = SchedulingService.lock_visit(
+                    db,
+                    visit_id
+                )
+
+                booked_appliance = normalize_appliance(
+                    visit.appliance_type
+                )
+
+                requested_appliance = normalize_appliance(
+                    details.get("appliance_type")
+                )
+
+                if (
+                    requested_appliance
+                    and requested_appliance != booked_appliance
+                ):
+
+                    appliance_conflict = True
+
+                    requires_human = True
+
+                    escalation_priority = "normal"
+
+                    escalation_reason = (
+                        f"Booked appliance is "
+                        f"{visit.appliance_type}, "
+                        f"but customer reported "
+                        f"{details.get('appliance_type')}"
+                    )
+
+                elif intent == "confirm":
+
+                    reservation = (
+                        SchedulingService
+                        .get_existing_reservation(
+                            db=db,
+                            visit_id=visit_id
+                        )
+                    )
+
+                    preferred_slot = (
+                        details.get("preferred_slot")
+                        or visit.preferred_slot
+                    )
+
+                    preferred_date = details.get(
+                        "preferred_date"
+                    )
+
+                    date_changed = (
+                        bool(preferred_date)
+                        and str(preferred_date)
+                        != reservation["visit_date"]
+                    )
+
+                    time_changed = (
+                        bool(preferred_slot)
+                        and preferred_slot
+                        != reservation["time_slot"]
+                    )
+
+                    if date_changed or time_changed:
+
+                        intent = "reschedule"
+
+                        appointment_intent = "reschedule"
+
             # PRIORITY 1: Urgent safety issue
+
             if urgency == "urgent":
 
                 decision = "escalate"
@@ -108,10 +235,13 @@ def decision_agent(state: AgentState) -> dict:
                 )
 
                 requires_human = True
+
                 escalation_priority = "urgent"
+
                 escalation_reason = decision_reason
 
                 next_action = "human_review"
+
                 workflow_status = "running"
 
                 message = (
@@ -122,6 +252,7 @@ def decision_agent(state: AgentState) -> dict:
                 )
 
             # PRIORITY 2: Customer opt-out
+
             elif do_not_call:
 
                 decision = "opt_out"
@@ -137,6 +268,7 @@ def decision_agent(state: AgentState) -> dict:
                 )
 
             # PRIORITY 3: Existing escalation
+
             elif requires_human:
 
                 decision = "escalate"
@@ -149,25 +281,42 @@ def decision_agent(state: AgentState) -> dict:
                 escalation_reason = decision_reason
 
                 next_action = "human_review"
+
                 workflow_status = "running"
 
-                message = (
-                    "Our support team will assist you."
-                )
+                if appliance_conflict:
+
+                    message = (
+                        "The appliance you reported does "
+                        "not match your existing booking. "
+                        "Our support team will help clarify "
+                        "your request."
+                    )
+
+                else:
+
+                    message = (
+                        "Our support team will assist you."
+                    )
 
             # PRIORITY 4: Confirm appointment
+
             elif intent == "confirm":
 
-                # Preserve extracted problem details
                 VisitRepository.update_details(
                     db=db,
                     visit_id=visit_id,
-                    problem_description=details.get(
-                        "problem_description"
-                    ) or visit.problem_description,
-                    preferred_slot=details.get(
-                        "preferred_slot"
-                    ) or visit.preferred_slot,
+
+                    problem_description=(
+                        details.get("problem_description")
+                        or visit.problem_description
+                    ),
+
+                    preferred_slot=(
+                        details.get("preferred_slot")
+                        or visit.preferred_slot
+                    ),
+
                     urgency=urgency
                 )
 
@@ -180,9 +329,9 @@ def decision_agent(state: AgentState) -> dict:
 
                 decision = "confirm"
 
-                decision_reason = decision_result[
-                    "reason"
-                ]
+                decision_reason = decision_result["reason"]
+
+                appointment_intent = "confirm"
 
                 message = (
                     "Your existing appointment "
@@ -190,6 +339,7 @@ def decision_agent(state: AgentState) -> dict:
                 )
 
             # PRIORITY 5: Cancel appointment
+
             elif intent == "cancel":
 
                 decision_result = (
@@ -201,15 +351,14 @@ def decision_agent(state: AgentState) -> dict:
 
                 decision = "cancel"
 
-                decision_reason = decision_result[
-                    "reason"
-                ]
+                appointment_intent = "cancel"
+
+                decision_reason = decision_result["reason"]
 
                 released_slot_id = decision_result.get(
                     "released_slot_id"
                 )
 
-                # Find waiting-list candidate
                 if released_slot_id is not None:
 
                     waiting_candidate = (
@@ -224,7 +373,10 @@ def decision_agent(state: AgentState) -> dict:
                 )
 
             # PRIORITY 6: Reschedule appointment
+
             elif intent == "reschedule":
+
+                appointment_intent = "reschedule"
 
                 requested_slot_id = state.get(
                     "requested_slot_id"
@@ -234,13 +386,20 @@ def decision_agent(state: AgentState) -> dict:
                     "preferred_date"
                 )
 
+                preferred_slot = details.get(
+                    "preferred_slot"
+                )
+
                 target_date = (
-                    date.fromisoformat(preferred_date)
+                    date.fromisoformat(
+                        str(preferred_date)
+                    )
                     if preferred_date
                     else visit.visit_date
                 )
 
-                # Customer has not selected a slot yet
+                # Offer available slots
+
                 if requested_slot_id is None:
 
                     available_slots = (
@@ -249,6 +408,11 @@ def decision_agent(state: AgentState) -> dict:
                             appliance_type=visit.appliance_type,
                             visit_date=target_date
                         )
+                    )
+
+                    available_slots = prioritize_slots(
+                        available_slots,
+                        preferred_slot
                     )
 
                     decision = "offer_slots"
@@ -267,7 +431,8 @@ def decision_agent(state: AgentState) -> dict:
                         options = []
 
                         for index, slot in enumerate(
-                            available_slots, start=1
+                            available_slots,
+                            start=1
                         ):
 
                             options.append(
@@ -276,11 +441,34 @@ def decision_agent(state: AgentState) -> dict:
                                 f"{slot['end_time']}"
                             )
 
-                        message = (
-                            "Available appointment slots are: "
-                            + "; ".join(options)
-                            + ". Please select an option."
+                        preferred_available = any(
+                            (
+                                f"{slot['start_time']}-"
+                                f"{slot['end_time']}"
+                            ) == preferred_slot
+
+                            for slot in available_slots
                         )
+
+                        if (
+                            preferred_slot
+                            and not preferred_available
+                        ):
+
+                            message = (
+                                "Your preferred time is not "
+                                "available. Alternative slots: "
+                                + "; ".join(options)
+                                + ". Please select an option."
+                            )
+
+                        else:
+
+                            message = (
+                                "Available appointment slots: "
+                                + "; ".join(options)
+                                + ". Please select an option."
+                            )
 
                     else:
 
@@ -291,17 +479,18 @@ def decision_agent(state: AgentState) -> dict:
                         )
 
                         next_action = "human_review"
+
                         workflow_status = "running"
 
                         message = (
-                            "No slots are available on "
-                            "your requested date. "
+                            "No suitable slots are available. "
                             "Our support team can assist you."
                         )
 
+                # Process selected slot
+
                 else:
 
-                    # Attempt selected slot reservation
                     decision_result = (
                         SchedulingService.reschedule_visit(
                             db=db,
@@ -310,10 +499,11 @@ def decision_agent(state: AgentState) -> dict:
                         )
                     )
 
-                    if (
-                        decision_result.get("status")
-                        == "slot_unavailable"
-                    ):
+                    result_status = decision_result.get(
+                        "status"
+                    )
+
+                    if result_status == "slot_unavailable":
 
                         decision = "offer_alternatives"
 
@@ -327,15 +517,16 @@ def decision_agent(state: AgentState) -> dict:
                             )
                         )
 
+                        available_slots = prioritize_slots(
+                            available_slots,
+                            preferred_slot
+                        )
+
                         if available_slots:
 
-                            next_action = (
-                                "await_slot_selection"
-                            )
+                            next_action = "await_slot_selection"
 
-                            workflow_status = (
-                                "awaiting_input"
-                            )
+                            workflow_status = "awaiting_input"
 
                             message = (
                                 "Your requested slot is full. "
@@ -352,6 +543,7 @@ def decision_agent(state: AgentState) -> dict:
                             )
 
                             next_action = "human_review"
+
                             workflow_status = "running"
 
                             message = (
@@ -360,7 +552,7 @@ def decision_agent(state: AgentState) -> dict:
                                 "is required."
                             )
 
-                    else:
+                    elif result_status == "scheduled":
 
                         decision = "reschedule"
 
@@ -375,6 +567,29 @@ def decision_agent(state: AgentState) -> dict:
                         new_slot_id = decision_result.get(
                             "new_slot_id"
                         )
+
+                        # Persist problem details while
+                        # preserving the actual allocated slot.
+
+                        if new_slot_id is not None:
+
+                            VisitRepository.update_details(
+                                db=db,
+                                visit_id=visit_id,
+
+                                problem_description=(
+                                    details.get(
+                                        "problem_description"
+                                    )
+                                    or visit.problem_description
+                                ),
+
+                                preferred_slot=(
+                                    visit.preferred_slot
+                                ),
+
+                                urgency=urgency
+                            )
 
                         if (
                             old_slot_id is not None
@@ -391,12 +606,44 @@ def decision_agent(state: AgentState) -> dict:
                                 )
                             )
 
+                        if new_slot_id is None:
+
+                            message = (
+                                "Your existing appointment "
+                                "remains scheduled."
+                            )
+
+                        else:
+
+                            message = (
+                                "Your appointment has been "
+                                "rescheduled successfully."
+                            )
+
+                    else:
+
+                        decision = "escalate"
+
+                        requires_human = True
+
+                        decision_reason = (
+                            "Appointment requires further "
+                            "scheduling verification"
+                        )
+
+                        escalation_reason = decision_reason
+
+                        next_action = "human_review"
+
+                        workflow_status = "running"
+
                         message = (
-                            "Your appointment has been "
-                            "rescheduled successfully."
+                            "Our support team will help "
+                            "verify your appointment."
                         )
 
             # PRIORITY 7: Unknown intention
+
             else:
 
                 decision = "escalate"
@@ -410,12 +657,15 @@ def decision_agent(state: AgentState) -> dict:
                 escalation_reason = decision_reason
 
                 next_action = "human_review"
+
                 workflow_status = "running"
 
                 message = (
                     "Our support team will help "
                     "clarify your request."
                 )
+
+    # Transaction failure handling
 
     except Exception:
 
@@ -436,10 +686,11 @@ def decision_agent(state: AgentState) -> dict:
         decision_result = {}
 
         released_slot_id = None
+
         available_slots = []
+
         waiting_candidate = None
 
-        # Transaction was rolled back
         do_not_call = state.get(
             "do_not_call", False
         )
@@ -449,6 +700,7 @@ def decision_agent(state: AgentState) -> dict:
         escalation_reason = decision_reason
 
         next_action = "human_review"
+
         workflow_status = "running"
 
         message = (
@@ -457,10 +709,14 @@ def decision_agent(state: AgentState) -> dict:
         )
 
     duration_ms = int(
-        (time.perf_counter() - start_time) * 1000
+        (
+            time.perf_counter()
+            - start_time
+        ) * 1000
     )
 
-    # MongoDB audit logging after SQL transaction
+    # MongoDB audit logging
+
     try:
 
         AuditService.save_decision(
@@ -468,11 +724,15 @@ def decision_agent(state: AgentState) -> dict:
             visit_id=visit_id,
             decision=decision,
             reason=decision_reason,
+
             result={
                 **decision_result,
                 "released_slot_id": released_slot_id,
-                "waiting_candidate": waiting_candidate
+                "waiting_candidate": waiting_candidate,
+                "intent": intent,
+                "appointment_intent": appointment_intent
             },
+
             event_id=f"{event_id}:decision"
         )
 
@@ -489,6 +749,7 @@ def decision_agent(state: AgentState) -> dict:
             session_id=session_id,
             visit_id=visit_id,
             agent_name="decision_agent",
+
             status=(
                 "failed"
                 if decision == "failed"
@@ -496,12 +757,15 @@ def decision_agent(state: AgentState) -> dict:
                 if requires_human
                 else "completed"
             ),
+
             duration_ms=duration_ms,
+
             error=(
                 decision_reason
                 if decision == "failed"
                 else None
             ),
+
             event_id=f"{event_id}:decision:execution"
         )
 
@@ -515,8 +779,22 @@ def decision_agent(state: AgentState) -> dict:
             "Decision Agent audit failed"
         )
 
+    # Return updated LangGraph state
+
     return {
         "current_agent": "decision_agent",
+
+        "intent": intent,
+
+        "appointment_intent": (
+            intent
+            if intent in (
+                "confirm",
+                "cancel",
+                "reschedule"
+            )
+            else appointment_intent
+        ),
 
         "decision": decision,
 
